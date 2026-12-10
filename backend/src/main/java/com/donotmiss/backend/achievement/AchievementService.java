@@ -1,5 +1,6 @@
 package com.donotmiss.backend.achievement;
 
+import com.donotmiss.backend.capabilityv2.ReflectionCorrectionService;
 import com.donotmiss.backend.challenge.ChallengeEntity;
 import com.donotmiss.backend.common.ApiException;
 import com.donotmiss.backend.common.PageResponse;
@@ -20,13 +21,16 @@ public class AchievementService {
     private final AchievementRecordRepository achievementRecordRepository;
     private final UserProfileSnapshotDirtyService profileSnapshotDirtyService;
     private final DomainEventPublisher domainEventPublisher;
+    private final ReflectionCorrectionService reflectionCorrections;
 
     public AchievementService(AchievementRecordRepository achievementRecordRepository,
                               UserProfileSnapshotDirtyService profileSnapshotDirtyService,
-                              DomainEventPublisher domainEventPublisher) {
+                              DomainEventPublisher domainEventPublisher,
+                              ReflectionCorrectionService reflectionCorrections) {
         this.achievementRecordRepository = achievementRecordRepository;
         this.profileSnapshotDirtyService = profileSnapshotDirtyService;
         this.domainEventPublisher = domainEventPublisher;
+        this.reflectionCorrections = reflectionCorrections;
     }
 
     @Transactional
@@ -44,10 +48,14 @@ public class AchievementService {
     public AchievementRecordEntity createFromChallenge(String userId, ChallengeEntity challenge) {
         return achievementRecordRepository.findByUserIdAndSourceTypeAndSourceId(userId, AchievementSourceType.CHALLENGE, challenge.getId())
                 .map(record -> {
+                    boolean changed = ReflectionCorrectionService.reflectionChanged(
+                            record.getDid(), record.getLearned(), challenge.getDid(), challenge.getLearned());
                     record.setDid(challenge.getDid());
                     record.setLearned(challenge.getLearned());
-                    enqueueDerivedAnalysis(record);
-                    profileSnapshotDirtyService.markDirty(userId, "updated-completed-challenge");
+                    if (changed) {
+                        reflectionCorrections.request(record.getId(), record.getUserId());
+                        profileSnapshotDirtyService.markDirty(userId, "updated-completed-challenge");
+                    }
                     return record;
                 })
                 .orElseGet(() -> {
@@ -84,10 +92,16 @@ public class AchievementService {
                                                                       AchievementDtos.ReflectionRequest request) {
         AchievementRecordEntity record = achievementRecordRepository.findByIdAndUserId(recordId, userId)
                 .orElseThrow(() -> ApiException.notFound("历史记录不存在：" + recordId));
-        record.setDid(blankToNull(request.did()));
-        record.setLearned(blankToNull(request.learned()));
-        enqueueDerivedAnalysis(record);
-        profileSnapshotDirtyService.markDirty(userId, "updated-achievement-reflection");
+        String did = blankToNull(request.did());
+        String learned = blankToNull(request.learned());
+        boolean changed = ReflectionCorrectionService.reflectionChanged(record.getDid(), record.getLearned(), did, learned);
+        record.setDid(did);
+        record.setLearned(learned);
+        if (changed) {
+            // Re-scored after a quiet period, at most three times a day (PROBLEM_LOG 079).
+            reflectionCorrections.request(record.getId(), record.getUserId());
+            profileSnapshotDirtyService.markDirty(userId, "updated-achievement-reflection");
+        }
         return AchievementDtos.AchievementRecordResponse.from(record);
     }
 

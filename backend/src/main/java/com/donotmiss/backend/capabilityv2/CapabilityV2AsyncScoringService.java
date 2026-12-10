@@ -58,6 +58,7 @@ public class CapabilityV2AsyncScoringService {
     private final AgentRunService agentRunService;
     private final AgentTraceArtifactService artifactService;
     private final ObjectMapper objectMapper;
+    private final ReflectionCorrectionService corrections;
 
     public CapabilityV2AsyncScoringService(
             CapabilityEvidenceInputService evidenceInputService,
@@ -71,8 +72,10 @@ public class CapabilityV2AsyncScoringService {
             ResumeInterviewEvidenceRepository resumeEvidenceRepository,
             AgentRunService agentRunService,
             AgentTraceArtifactService artifactService,
-            ObjectMapper objectMapper
+            ObjectMapper objectMapper,
+            ReflectionCorrectionService corrections
     ) {
+        this.corrections = corrections;
         this.resumeEvidenceRepository = resumeEvidenceRepository;
         this.evidenceInputService = evidenceInputService;
         this.userKnowledgeBucketService = userKnowledgeBucketService;
@@ -95,7 +98,10 @@ public class CapabilityV2AsyncScoringService {
         requireMessage(recordId, userId, assessmentId);
         CapabilityEvidenceInput evidence = evidenceInputService.fromAchievement(recordId, userId.trim());
         AbilityEvidenceAssessmentEntity assessment = verifyAssessmentOwnership(assessmentId, recordId, evidence.userId());
-        return run(evidence, assessment, evidenceQuality, novelty, "recordId=" + recordId);
+        ProcessingOutcome outcome = run(evidence, assessment, evidenceQuality, novelty, "recordId=" + recordId);
+        // Answers a pending reflection correction, if there is one for this record (PROBLEM_LOG 079).
+        corrections.recordOutcome(recordId, outcome.correctionState(), outcome.summary());
+        return outcome;
     }
 
     /**
@@ -124,14 +130,26 @@ public class CapabilityV2AsyncScoringService {
             return ProcessingOutcome.skipped(evidence.evidenceId(), "证据不具备计分资格：" + evidence.eligibilityReason());
         }
         // Checked before any model call, so a redelivered message costs nothing.
-        if (scoringService.hasRecordedBusinessEvidence(evidence)) {
+        CapabilityV2ScoringService.LedgerState ledger = scoringService.ledgerState(evidence);
+        if (ledger == CapabilityV2ScoringService.LedgerState.SAME) {
             return ProcessingOutcome.skipped(evidence.evidenceId(), "重复投递：该证据已写入 V2 能力账本");
+        }
+        if (ledger == CapabilityV2ScoringService.LedgerState.CHANGED) {
+            // The content changed (an edited reflection). If a bucket it was scored on is in a
+            // promotion review, the correction waits; no model is called for nothing.
+            for (CapabilityEvidenceLinkEntity link : scoringService.activeLinks(evidence)) {
+                if (scoringService.reviewOpen(evidence.userId(), link.getBucketId())) {
+                    return ProcessingOutcome.deferred(evidence.evidenceId(),
+                            "更正暂缓：能力标签 " + link.getBucketId() + " 正在晋级复核");
+                }
+            }
         }
 
         Trace trace = new Trace(agentRunService.startRun(
                 evidence.userId(),
                 AgentRunType.CAPABILITY_V2_PIPELINE,
-                "双标签归因与评分：" + evidence.title(),
+                (ledger == CapabilityV2ScoringService.LedgerState.CHANGED ? "心得修改后更正：" : "双标签归因与评分：")
+                        + evidence.title(),
                 sourceLabel + ", assessmentId=" + assessment.getId() + ", evidenceId=" + evidence.evidenceId()
         ));
         try {
@@ -217,6 +235,11 @@ public class CapabilityV2AsyncScoringService {
                         }
                         trace.artifact(AgentStepName.CAPABILITY_V2_WRITE, "capability.score.results",
                                 result.scoring().bucketResults(), result.scoring().bucketResults().size() + " buckets scored");
+                        if (result.correction() != null) {
+                            trace.artifact(AgentStepName.CAPABILITY_V2_WRITE, "capability.correction",
+                                    result.correction(), correctionSummary(result.correction()));
+                            return correctionSummary(result.correction());
+                        }
                         return "scoredBuckets=" + result.scoring().bucketResults().size()
                                 + ", skippedAssignments=" + result.scoring().skippedAssignments();
                     });
@@ -224,6 +247,22 @@ public class CapabilityV2AsyncScoringService {
             if (written.duplicate()) {
                 agentRunService.finishRun(trace.runId(), "duplicate delivery");
                 return ProcessingOutcome.skipped(evidence.evidenceId(), "重复投递：该证据已写入 V2 能力账本");
+            }
+            if (written.correction() != null) {
+                String summary = correctionSummary(written.correction());
+                agentRunService.finishRun(trace.runId(), summary);
+                return new ProcessingOutcome(
+                        evidence.evidenceId(),
+                        false,
+                        "已按新心得更正：" + summary,
+                        written.knowledge().assignments().size(),
+                        written.function().assignments().size(),
+                        written.scoring().bucketResults().size(),
+                        written.scoring().skippedAssignments(),
+                        trace.runId(),
+                        true,
+                        false
+                );
             }
             agentRunService.finishRun(trace.runId(), "knowledge=" + written.knowledge().assignments().size()
                     + ", function=" + written.function().assignments().size()
@@ -238,10 +277,25 @@ public class CapabilityV2AsyncScoringService {
                     written.scoring().skippedAssignments(),
                     trace.runId()
             );
+        } catch (CapabilityV2PipelineWriter.CorrectionDeferredException deferred) {
+            // Everything was rolled back; the correction queue tries again later.
+            agentRunService.finishRun(trace.runId(), "correction deferred: " + deferred.getMessage());
+            return ProcessingOutcome.deferred(evidence.evidenceId(), "更正暂缓：" + deferred.getMessage());
         } catch (RuntimeException | Error exception) {
             agentRunService.failRun(trace.runId(), exception);
             throw exception;
         }
+    }
+
+    private String correctionSummary(CapabilityV2ScoringService.CorrectionOutcome correction) {
+        List<String> parts = new ArrayList<>();
+        for (CapabilityV2ScoringService.BucketChange change : correction.changes()) {
+            parts.add("bucket " + change.bucketId() + ": "
+                    + change.before().ability() + "/" + change.before().rank()
+                    + " -> " + change.after().ability() + "/" + change.after().rank()
+                    + " (recomputed " + change.recomputedEvidence() + ")");
+        }
+        return "superseded=" + correction.supersededLinks() + ", " + String.join("; ", parts);
     }
 
     private AbilityEvidenceAssessmentEntity verifyAssessmentOwnership(Long assessmentId, Long recordId, String userId) {
@@ -409,10 +463,30 @@ public class CapabilityV2AsyncScoringService {
             int functionAssignments,
             int scoredBuckets,
             int skippedAssignments,
-            Long agentRunId
+            Long agentRunId,
+            boolean corrected,
+            boolean deferred
     ) {
+        public ProcessingOutcome(String evidenceId, boolean skipped, String summary, int knowledgeAssignments,
+                                 int functionAssignments, int scoredBuckets, int skippedAssignments, Long agentRunId) {
+            this(evidenceId, skipped, summary, knowledgeAssignments, functionAssignments, scoredBuckets,
+                    skippedAssignments, agentRunId, false, false);
+        }
+
         static ProcessingOutcome skipped(String evidenceId, String summary) {
             return new ProcessingOutcome(evidenceId, true, summary, 0, 0, 0, 0, null);
+        }
+
+        static ProcessingOutcome deferred(String evidenceId, String summary) {
+            return new ProcessingOutcome(evidenceId, true, summary, 0, 0, 0, 0, null, false, true);
+        }
+
+        ReflectionCorrectionService.Outcome correctionState() {
+            if (deferred) {
+                return ReflectionCorrectionService.Outcome.DEFERRED;
+            }
+            return corrected ? ReflectionCorrectionService.Outcome.CORRECTED
+                    : ReflectionCorrectionService.Outcome.NOTHING_TO_CORRECT;
         }
     }
 }

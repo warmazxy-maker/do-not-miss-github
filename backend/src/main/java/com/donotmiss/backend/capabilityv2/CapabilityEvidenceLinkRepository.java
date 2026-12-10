@@ -10,6 +10,9 @@ public interface CapabilityEvidenceLinkRepository extends JpaRepository<Capabili
 
     boolean existsByUserIdAndSourceTypeAndSourceId(String userId, String sourceType, String sourceId);
 
+    List<CapabilityEvidenceLinkEntity> findByUserIdAndSourceTypeAndSourceIdOrderByIdAsc(
+            String userId, String sourceType, String sourceId);
+
     List<CapabilityEvidenceLinkEntity> findByUserIdOrderByCreatedAtDesc(String userId);
 
     List<CapabilityEvidenceLinkEntity> findBySourceTypeAndSourceId(String sourceType, String sourceId);

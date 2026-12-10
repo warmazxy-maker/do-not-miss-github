@@ -52,6 +52,7 @@ class CapabilityV2AsyncScoringServiceTest {
     @Mock private ResumeInterviewEvidenceRepository resumeEvidenceRepository;
     @Mock private AgentRunService agentRunService;
     @Mock private AgentTraceArtifactService artifactService;
+    @Mock private ReflectionCorrectionService corrections;
 
     @Test
     void runsModelStepsFirstThenWritesOnceUnderOneTracedRun() {
@@ -73,7 +74,7 @@ class CapabilityV2AsyncScoringServiceTest {
                         List.of(assignment(11L, CapabilityBucketType.KNOWLEDGE, "Java")), "m", "s", List.of()),
                 new FunctionCapabilityAttributionAgent.FunctionAttributionOutcome("f", List.of(),
                         List.of(assignment(22L, CapabilityBucketType.FUNCTION, "后端开发")), "m", "s", List.of()),
-                new CapabilityV2ScoringService.ScoringOutcome(evidence.evidenceId(), 0, List.of())));
+                new CapabilityV2ScoringService.ScoringOutcome(evidence.evidenceId(), 0, List.of()), null));
 
         CapabilityV2AsyncScoringService.ProcessingOutcome result = service().process(
                 99L, "student-1", 71L, new BigDecimal("0.82"), new BigDecimal("0.91"));
@@ -118,7 +119,7 @@ class CapabilityV2AsyncScoringServiceTest {
         when(evidenceInputService.fromAchievement(99L, "student-1")).thenReturn(evidence);
         when(assessmentRepository.findById(71L)).thenReturn(Optional.of(assessment(71L)));
         when(jobRepository.findById(501L)).thenReturn(Optional.of(job(99L, "student-1")));
-        when(scoringService.hasRecordedBusinessEvidence(evidence)).thenReturn(true);
+        when(scoringService.ledgerState(evidence)).thenReturn(CapabilityV2ScoringService.LedgerState.SAME);
 
         CapabilityV2AsyncScoringService.ProcessingOutcome result = service().process(
                 99L, "student-1", 71L, new BigDecimal("0.82"), BigDecimal.ONE);
@@ -135,7 +136,7 @@ class CapabilityV2AsyncScoringServiceTest {
         when(resumeEvidenceRepository.findById(31L)).thenReturn(Optional.of(resumeRow(31L, 71L)));
         when(assessmentRepository.findById(71L)).thenReturn(Optional.of(assessment(71L)));
         when(jobRepository.findById(501L)).thenReturn(Optional.of(job(null, "student-1")));
-        when(scoringService.hasRecordedBusinessEvidence(evidence)).thenReturn(false);
+        when(scoringService.ledgerState(evidence)).thenReturn(CapabilityV2ScoringService.LedgerState.NEW);
         when(agentRunService.startRun(eq("student-1"), eq(AgentRunType.CAPABILITY_V2_PIPELINE), anyString(), anyString()))
                 .thenReturn(RUN_ID);
         FunctionCapabilityAttributionAgent.DeliveryGate gate = new FunctionCapabilityAttributionAgent.DeliveryGate(true, List.of(), "ok");
@@ -149,7 +150,7 @@ class CapabilityV2AsyncScoringServiceTest {
         when(writer.write(any())).thenReturn(new CapabilityV2PipelineWriter.WriteResult(false,
                 new KnowledgeBucketNormalizationAgent.KnowledgeClassificationOutcome("k", List.of(), List.of(), "m", "s", List.of()),
                 new FunctionCapabilityAttributionAgent.FunctionAttributionOutcome("f", List.of(), List.of(), "m", "s", List.of()),
-                new CapabilityV2ScoringService.ScoringOutcome(evidence.evidenceId(), 0, List.of())));
+                new CapabilityV2ScoringService.ScoringOutcome(evidence.evidenceId(), 0, List.of()), null));
 
         CapabilityV2AsyncScoringService.ProcessingOutcome result = service().processResumeEvidence(
                 31L, "student-1", 71L, new BigDecimal("0.7"), new BigDecimal("0.7"));
@@ -175,7 +176,7 @@ class CapabilityV2AsyncScoringServiceTest {
         when(resumeEvidenceRepository.findById(31L)).thenReturn(Optional.of(resumeRow(31L, 71L)));
         when(assessmentRepository.findById(71L)).thenReturn(Optional.of(assessment(71L)));
         when(jobRepository.findById(501L)).thenReturn(Optional.of(job(null, "student-1")));
-        when(scoringService.hasRecordedBusinessEvidence(evidence)).thenReturn(true);
+        when(scoringService.ledgerState(evidence)).thenReturn(CapabilityV2ScoringService.LedgerState.SAME);
 
         CapabilityV2AsyncScoringService.ProcessingOutcome result = service().processResumeEvidence(
                 31L, "student-1", 71L, BigDecimal.ONE, BigDecimal.ONE);
@@ -207,6 +208,65 @@ class CapabilityV2AsyncScoringServiceTest {
         verifyNoInteractions(writer, agentRunService);
     }
 
+    @Test
+    void editedEvidenceOnABucketUnderReviewWaitsWithoutCallingAModel() {
+        CapabilityEvidenceInput evidence = evidence();
+        when(evidenceInputService.fromAchievement(99L, "student-1")).thenReturn(evidence);
+        when(assessmentRepository.findById(71L)).thenReturn(Optional.of(assessment(71L)));
+        when(jobRepository.findById(501L)).thenReturn(Optional.of(job(99L, "student-1")));
+        when(scoringService.ledgerState(evidence)).thenReturn(CapabilityV2ScoringService.LedgerState.CHANGED);
+        CapabilityEvidenceLinkEntity old = new CapabilityEvidenceLinkEntity();
+        old.setBucketId(11L);
+        when(scoringService.activeLinks(evidence)).thenReturn(List.of(old));
+        when(scoringService.reviewOpen("student-1", 11L)).thenReturn(true);
+
+        CapabilityV2AsyncScoringService.ProcessingOutcome result = service().process(
+                99L, "student-1", 71L, new BigDecimal("0.82"), BigDecimal.ONE);
+
+        assertTrue(result.deferred());
+        verifyNoInteractions(writer, agentRunService, knowledgeAgent);
+        verify(corrections).recordOutcome(eq(99L), eq(ReflectionCorrectionService.Outcome.DEFERRED), anyString());
+    }
+
+    @Test
+    void editedEvidenceIsCorrectedAndTheQueueIsTold() {
+        CapabilityEvidenceInput evidence = evidence();
+        when(evidenceInputService.fromAchievement(99L, "student-1")).thenReturn(evidence);
+        when(assessmentRepository.findById(71L)).thenReturn(Optional.of(assessment(71L)));
+        when(jobRepository.findById(501L)).thenReturn(Optional.of(job(99L, "student-1")));
+        when(scoringService.ledgerState(evidence)).thenReturn(CapabilityV2ScoringService.LedgerState.CHANGED);
+        when(scoringService.activeLinks(evidence)).thenReturn(List.of());
+        when(agentRunService.startRun(eq("student-1"), eq(AgentRunType.CAPABILITY_V2_PIPELINE), anyString(), anyString()))
+                .thenReturn(RUN_ID);
+        FunctionCapabilityAttributionAgent.DeliveryGate gate = new FunctionCapabilityAttributionAgent.DeliveryGate(true, List.of(), "ok");
+        when(userKnowledgeBucketService.loadForUser("student-1")).thenReturn(List.of());
+        when(knowledgeAgent.decide(evidence, List.of())).thenReturn(new KnowledgeBucketNormalizationAgent.KnowledgeDecision(
+                "p", "m", "s", null, List.of(), List.of()));
+        when(functionAgent.recall(evidence)).thenReturn(List.of());
+        when(functionAgent.deliveryGate(evidence)).thenReturn(gate);
+        when(functionAgent.decide(evidence, List.of(), gate)).thenReturn(new FunctionCapabilityAttributionAgent.FunctionDecision(
+                "m", "s", null, List.of(), List.of()));
+        CapabilityV2ScoringService.ScoringOutcome scoring = new CapabilityV2ScoringService.ScoringOutcome(evidence.evidenceId(), 0, List.of());
+        CapabilityV2Replayer.Snapshot before = new CapabilityV2Replayer.Snapshot(
+                new BigDecimal("12"), new BigDecimal("20"), new BigDecimal("0.8"), "FOUNDATION", 2);
+        CapabilityV2Replayer.Snapshot after = new CapabilityV2Replayer.Snapshot(
+                new BigDecimal("15"), new BigDecimal("24"), new BigDecimal("0.78"), "FOUNDATION", 2);
+        when(writer.write(any())).thenReturn(new CapabilityV2PipelineWriter.WriteResult(false,
+                new KnowledgeBucketNormalizationAgent.KnowledgeClassificationOutcome("k", List.of(), List.of(), "m", "s", List.of()),
+                new FunctionCapabilityAttributionAgent.FunctionAttributionOutcome("f", List.of(), List.of(), "m", "s", List.of()),
+                scoring,
+                new CapabilityV2ScoringService.CorrectionOutcome(scoring, 1,
+                        List.of(new CapabilityV2ScoringService.BucketChange(11L, before, after, 2, true)))));
+
+        CapabilityV2AsyncScoringService.ProcessingOutcome result = service().process(
+                99L, "student-1", 71L, new BigDecimal("0.82"), BigDecimal.ONE);
+
+        assertTrue(result.corrected());
+        assertTrue(result.summary().contains("20/FOUNDATION -> 24/FOUNDATION"), result.summary());
+        verify(corrections).recordOutcome(eq(99L), eq(ReflectionCorrectionService.Outcome.CORRECTED), anyString());
+        verify(artifactService).record(eq(RUN_ID), eq(AgentStepName.CAPABILITY_V2_WRITE), eq("capability.correction"), any(), anyString());
+    }
+
     private ResumeInterviewEvidenceEntity resumeRow(Long id, Long assessmentId) {
         ResumeInterviewEvidenceEntity row = new ResumeInterviewEvidenceEntity();
         setId(row, id);
@@ -230,7 +290,7 @@ class CapabilityV2AsyncScoringServiceTest {
         when(evidenceInputService.fromAchievement(99L, "student-1")).thenReturn(evidence);
         when(assessmentRepository.findById(71L)).thenReturn(Optional.of(assessment(71L)));
         when(jobRepository.findById(501L)).thenReturn(Optional.of(job(99L, "student-1")));
-        when(scoringService.hasRecordedBusinessEvidence(evidence)).thenReturn(false);
+        when(scoringService.ledgerState(evidence)).thenReturn(CapabilityV2ScoringService.LedgerState.NEW);
         return evidence;
     }
 
@@ -238,7 +298,7 @@ class CapabilityV2AsyncScoringServiceTest {
         return new CapabilityV2AsyncScoringService(
                 evidenceInputService, userKnowledgeBucketService, knowledgeAgent, functionAgent, scoringService,
                 writer, assessmentRepository, jobRepository, resumeEvidenceRepository, agentRunService, artifactService,
-                new ObjectMapper());
+                new ObjectMapper(), corrections);
     }
 
     private AbilityEvidenceAssessmentEntity assessment(Long id) {

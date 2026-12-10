@@ -49,6 +49,7 @@ public class CapabilityV2ScoringService {
     private final CapabilityEvidenceLinkRepository evidenceLinkRepository;
     private final CapabilityScoreAuditRepository scoreAuditRepository;
     private final RankPromotionPolicy rankPolicy;
+    private final CapabilityV2Replayer replayer;
     private final ObjectMapper objectMapper;
 
     public CapabilityV2ScoringService(
@@ -59,9 +60,11 @@ public class CapabilityV2ScoringService {
             CapabilityEvidenceLinkRepository evidenceLinkRepository,
             CapabilityScoreAuditRepository scoreAuditRepository,
             RankPromotionPolicy rankPolicy,
+            CapabilityV2Replayer replayer,
             ObjectMapper objectMapper
     ) {
         this.calculator = calculator;
+        this.replayer = replayer;
         this.rankPolicy = rankPolicy;
         this.fairnessPolicy = fairnessPolicy;
         this.profileRepository = profileRepository;
@@ -108,7 +111,7 @@ public class CapabilityV2ScoringService {
             CapabilityEvidenceLinkEntity link = createEvidenceLink(request, planned, state, idempotencyKey, status);
             link = evidenceLinkRepository.save(link);
 
-            CapabilityScoreAuditEntity audit = createAudit(request, planned, state, link, output, status);
+            CapabilityScoreAuditEntity audit = createAudit(request, planned, state, link, output, status, profileConfidence);
             scoreAuditRepository.save(audit);
             results.add(new BucketScoreResult(
                     planned.assignment().bucketId(),
@@ -140,14 +143,110 @@ public class CapabilityV2ScoringService {
      * and accidentally turning one completion into an additional score.
      */
     public boolean hasRecordedBusinessEvidence(CapabilityEvidenceInput evidence) {
+        return ledgerState(evidence) == LedgerState.SAME;
+    }
+
+    /**
+     * What the V2 ledger already holds for this business record (PROBLEM_LOG 079).
+     * <ul>
+     *     <li>NEW: nothing active yet, score normally;</li>
+     *     <li>SAME: active links carry the current evidence hash, so this is a redelivery;</li>
+     *     <li>CHANGED: active links were scored from older content (an edited reflection), so the
+     *     old scores are replaced through {@link #correct}.</li>
+     * </ul>
+     */
+    public LedgerState ledgerState(CapabilityEvidenceInput evidence) {
         if (evidence == null) {
-            return false;
+            return LedgerState.NEW;
         }
-        return evidenceLinkRepository.existsByUserIdAndSourceTypeAndSourceId(
-                evidence.userId(),
-                evidence.sourceKind().name(),
-                evidence.sourceId()
-        );
+        List<CapabilityEvidenceLinkEntity> active = activeLinks(evidence);
+        if (active.isEmpty()) {
+            return LedgerState.NEW;
+        }
+        boolean allCurrent = active.stream()
+                .allMatch(link -> safe(evidence.evidenceHash()).equals(safe(link.getEvidenceHash())));
+        return allCurrent ? LedgerState.SAME : LedgerState.CHANGED;
+    }
+
+    public List<CapabilityEvidenceLinkEntity> activeLinks(CapabilityEvidenceInput evidence) {
+        return evidenceLinkRepository.findByUserIdAndSourceTypeAndSourceIdOrderByIdAsc(
+                        evidence.userId(), evidence.sourceKind().name(), evidence.sourceId()).stream()
+                .filter(link -> link.getStatus() != CapabilityEvidenceLinkStatus.SUPERSEDED)
+                .toList();
+    }
+
+    /** A promotion review in progress on this bucket; corrections wait for it to finish. */
+    public boolean reviewOpen(String userId, Long bucketId) {
+        return replayer.reviewOpen(userId, bucketId);
+    }
+
+    /** Buckets this request would score, after the same selection rules as {@link #score}. */
+    public List<Long> plannedBucketIds(ScoreRequest request) {
+        return planBuckets(request).stream().map(planned -> planned.assignment().bucketId()).toList();
+    }
+
+    /**
+     * Replaces the scores of an edited piece of evidence (PROBLEM_LOG 079). In one transaction:
+     * the old links are marked SUPERSEDED, the new links and audits are written, and every
+     * affected bucket is replayed from its evidence so later scores are recomputed too.
+     * The new evidence takes its place at the end of each bucket's history, because that is when
+     * it was scored. The caller checks first that no promotion review is open on these buckets.
+     */
+    @Transactional
+    public CorrectionOutcome correct(ScoreRequest request) {
+        requireEligible(request);
+        CapabilityEvidenceInput evidence = request.evidence();
+        BigDecimal profileConfidence = profileConfidence(evidence.userId());
+        List<CapabilityEvidenceLinkEntity> previous = activeLinks(evidence);
+        LinkedHashSet<Long> affected = new LinkedHashSet<>();
+        Map<Long, CapabilityV2Replayer.Snapshot> before = new LinkedHashMap<>();
+
+        for (CapabilityEvidenceLinkEntity link : previous) {
+            affected.add(link.getBucketId());
+            link.setStatus(CapabilityEvidenceLinkStatus.SUPERSEDED);
+            // Frees (bucket, key) for the new link of the same record; the old row stays as history.
+            link.setIdempotencyKey(link.getIdempotencyKey() + ":superseded:" + link.getId());
+            evidenceLinkRepository.saveAndFlush(link);
+        }
+
+        ScoringPreview preview = preview(request, profileConfidence);
+        Map<Long, CapabilityEvidenceLinkEntity> newLinks = new LinkedHashMap<>();
+        for (PlannedBucket planned : preview.plannedBuckets()) {
+            Long bucketId = planned.assignment().bucketId();
+            affected.add(bucketId);
+            UserCapabilityStateEntity state = stateRepository
+                    .findByUserIdAndBucketId(evidence.userId(), bucketId)
+                    .orElseGet(() -> stateRepository.save(createState(evidence.userId(), bucketId)));
+            // Numbers here are provisional: the replay below recomputes them in order.
+            AbilityScoringModels.ScoreOutput output = calculate(request, planned, state, profileConfidence);
+            CapabilityEvidenceLinkEntity link = evidenceLinkRepository.save(createEvidenceLink(
+                    request, planned, state, bucketIdempotencyKey(evidence, bucketId), CapabilityEvidenceLinkStatus.SCORED));
+            scoreAuditRepository.save(createAudit(
+                    request, planned, state, link, output, CapabilityEvidenceLinkStatus.SCORED, profileConfidence));
+            newLinks.put(bucketId, link);
+        }
+
+        List<BucketChange> changes = new ArrayList<>();
+        List<BucketScoreResult> results = new ArrayList<>();
+        for (Long bucketId : affected) {
+            stateRepository.findByUserIdAndBucketId(evidence.userId(), bucketId)
+                    .ifPresent(state -> before.put(bucketId, CapabilityV2Replayer.Snapshot.of(state)));
+            CapabilityV2Replayer.Plan plan = replayer.apply(replayer.plan(evidence.userId(), bucketId), request.agentRunId());
+            changes.add(new BucketChange(bucketId, before.getOrDefault(bucketId, plan.before()), plan.after(),
+                    plan.changedSteps(), newLinks.containsKey(bucketId)));
+        }
+        for (PlannedBucket planned : preview.plannedBuckets()) {
+            CapabilityEvidenceLinkEntity link = newLinks.get(planned.assignment().bucketId());
+            BucketScoreResult result = reusedResult(planned, link);
+            results.add(new BucketScoreResult(result.bucketId(), result.bucketType(), result.bucketName(), result.role(),
+                    result.originalRelevance(), result.adjustedRelevance(), result.relevanceConfidence(),
+                    result.experienceGain(), result.newAbilityScore(), result.newAbilityUncertainty(),
+                    link.getStatus(), List.of("CORRECTION"), false));
+        }
+        return new CorrectionOutcome(
+                new ScoringOutcome(evidence.evidenceId(), preview.skippedAssignments(), List.copyOf(results)),
+                previous.size(),
+                List.copyOf(changes));
     }
 
     /**
@@ -352,9 +451,12 @@ public class CapabilityV2ScoringService {
             UserCapabilityStateEntity state,
             CapabilityEvidenceLinkEntity link,
             AbilityScoringModels.ScoreOutput output,
-            CapabilityEvidenceLinkStatus status
+            CapabilityEvidenceLinkStatus status,
+            BigDecimal profileConfidence
     ) {
         Map<String, Object> factors = new LinkedHashMap<>(output.factorSnapshot());
+        // Stored so that a later correction can replay this score exactly (PROBLEM_LOG 079).
+        factors.put("profileConfidence", profileConfidence);
         factors.put("capabilityV2EvidenceId", request.evidence().evidenceId());
         factors.put("capabilityV2EvidenceHash", request.evidence().evidenceHash());
         factors.put("bucketType", planned.assignment().bucketType().name());
@@ -618,6 +720,21 @@ public class CapabilityV2ScoringService {
             BigDecimal actual = value == null ? fallback : value;
             return actual.max(BigDecimal.ZERO).min(BigDecimal.ONE).setScale(4, RoundingMode.HALF_UP);
         }
+    }
+
+    public enum LedgerState { NEW, SAME, CHANGED }
+
+    /** Result of replacing an edited evidence's scores; {@code changes} has one entry per affected bucket. */
+    public record CorrectionOutcome(ScoringOutcome scoring, int supersededLinks, List<BucketChange> changes) {
+    }
+
+    public record BucketChange(
+            Long bucketId,
+            CapabilityV2Replayer.Snapshot before,
+            CapabilityV2Replayer.Snapshot after,
+            long recomputedEvidence,
+            boolean scoredByNewContent
+    ) {
     }
 
     public record ScoringOutcome(

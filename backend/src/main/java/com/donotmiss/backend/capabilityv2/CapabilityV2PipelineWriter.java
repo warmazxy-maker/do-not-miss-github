@@ -31,7 +31,8 @@ public class CapabilityV2PipelineWriter {
     @Transactional
     public WriteResult write(WriteCommand command) {
         // Re-checked inside the transaction: a duplicate delivery may have finished while this one waited for the model.
-        if (scoringService.hasRecordedBusinessEvidence(command.evidence())) {
+        CapabilityV2ScoringService.LedgerState ledger = scoringService.ledgerState(command.evidence());
+        if (ledger == CapabilityV2ScoringService.LedgerState.SAME) {
             return WriteResult.alreadyRecorded();
         }
         KnowledgeBucketNormalizationAgent.KnowledgeClassificationOutcome knowledge = knowledgeAgent.apply(
@@ -39,7 +40,7 @@ public class CapabilityV2PipelineWriter {
         FunctionCapabilityAttributionAgent.FunctionAttributionOutcome function = functionAgent.apply(
                 command.evidence(), command.functionCandidates(), command.gate(), command.functionDecision(),
                 command.agentRunId());
-        CapabilityV2ScoringService.ScoringOutcome scoring = scoringService.score(new CapabilityV2ScoringService.ScoreRequest(
+        CapabilityV2ScoringService.ScoreRequest request = new CapabilityV2ScoringService.ScoreRequest(
                 command.evidence(),
                 command.legacyAssessmentId(),
                 command.signals(),
@@ -48,8 +49,18 @@ public class CapabilityV2PipelineWriter {
                 knowledge.assignments(),
                 function.assignments(),
                 command.agentRunId()
-        ));
-        return new WriteResult(false, knowledge, function, scoring);
+        );
+        if (ledger == CapabilityV2ScoringService.LedgerState.CHANGED) {
+            // A bucket the new content lands on may have a review open; checked before anything is replaced.
+            for (Long bucketId : scoringService.plannedBucketIds(request)) {
+                if (scoringService.reviewOpen(command.evidence().userId(), bucketId)) {
+                    throw new CorrectionDeferredException(bucketId);
+                }
+            }
+            CapabilityV2ScoringService.CorrectionOutcome correction = scoringService.correct(request);
+            return new WriteResult(false, knowledge, function, correction.scoring(), correction);
+        }
+        return new WriteResult(false, knowledge, function, scoringService.score(request), null);
     }
 
     public record WriteCommand(
@@ -71,10 +82,25 @@ public class CapabilityV2PipelineWriter {
             boolean duplicate,
             KnowledgeBucketNormalizationAgent.KnowledgeClassificationOutcome knowledge,
             FunctionCapabilityAttributionAgent.FunctionAttributionOutcome function,
-            CapabilityV2ScoringService.ScoringOutcome scoring
+            CapabilityV2ScoringService.ScoringOutcome scoring,
+            CapabilityV2ScoringService.CorrectionOutcome correction
     ) {
         static WriteResult alreadyRecorded() {
-            return new WriteResult(true, null, null, null);
+            return new WriteResult(true, null, null, null, null);
+        }
+    }
+
+    /** Thrown (and so rolling everything back) when a correction must wait for an open promotion review. */
+    public static class CorrectionDeferredException extends RuntimeException {
+        private final Long bucketId;
+
+        public CorrectionDeferredException(Long bucketId) {
+            super("能力标签 " + bucketId + " 正在晋级复核，更正等复核结束后再做");
+            this.bucketId = bucketId;
+        }
+
+        public Long bucketId() {
+            return bucketId;
         }
     }
 }

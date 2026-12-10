@@ -23,6 +23,7 @@ class CapabilityV2ScoringServiceTest {
             null,
             null,
             new RankPromotionPolicy(new AbilityScoreCalculator()),
+            null,
             new ObjectMapper()
     );
 

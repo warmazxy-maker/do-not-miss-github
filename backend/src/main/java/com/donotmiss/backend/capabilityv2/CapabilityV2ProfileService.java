@@ -63,6 +63,8 @@ public class CapabilityV2ProfileService {
                 .collect(Collectors.toMap(CapabilityBucketEntity::getId, Function.identity()));
 
         List<CapabilitySummary> summaries = states.stream()
+                // A bucket whose only evidence was replaced by a correction keeps its row, but is not shown.
+                .filter(state -> state.getEvidenceCount() > 0)
                 .map(state -> toSummary(state, bucketsById.get(state.getBucketId())))
                 .filter(Objects::nonNull)
                 .sorted(SUMMARY_ORDER)

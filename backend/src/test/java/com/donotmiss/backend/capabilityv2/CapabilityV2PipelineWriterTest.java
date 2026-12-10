@@ -12,8 +12,10 @@ import java.time.Instant;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -27,7 +29,7 @@ class CapabilityV2PipelineWriterTest {
     @Test
     void aDeliveryThatFinishedWhileThisOneWaitedForTheModelWritesNothing() {
         CapabilityV2PipelineWriter.WriteCommand command = command();
-        when(scoringService.hasRecordedBusinessEvidence(command.evidence())).thenReturn(true);
+        when(scoringService.ledgerState(command.evidence())).thenReturn(CapabilityV2ScoringService.LedgerState.SAME);
 
         assertTrue(writer().write(command).duplicate());
         verifyNoInteractions(knowledgeAgent, functionAgent);
@@ -36,7 +38,7 @@ class CapabilityV2PipelineWriterTest {
     @Test
     void scoresTheAppliedAssignmentsUnderTheSameRun() {
         CapabilityV2PipelineWriter.WriteCommand command = command();
-        when(scoringService.hasRecordedBusinessEvidence(command.evidence())).thenReturn(false);
+        when(scoringService.ledgerState(command.evidence())).thenReturn(CapabilityV2ScoringService.LedgerState.NEW);
         when(knowledgeAgent.apply(command.evidence(), List.of(), command.knowledgeDecision(), 9L))
                 .thenReturn(new KnowledgeBucketNormalizationAgent.KnowledgeClassificationOutcome("k", List.of(), List.of(), "m", "s", List.of()));
         when(functionAgent.apply(command.evidence(), List.of(), command.gate(), command.functionDecision(), 9L))
@@ -48,6 +50,39 @@ class CapabilityV2PipelineWriterTest {
         ArgumentCaptor<CapabilityV2ScoringService.ScoreRequest> request = ArgumentCaptor.forClass(CapabilityV2ScoringService.ScoreRequest.class);
         verify(scoringService).score(request.capture());
         assertEquals(9L, request.getValue().agentRunId());
+    }
+
+    @Test
+    void changedContentIsCorrectedInsteadOfScoredAgain() {
+        CapabilityV2PipelineWriter.WriteCommand command = command();
+        when(scoringService.ledgerState(command.evidence())).thenReturn(CapabilityV2ScoringService.LedgerState.CHANGED);
+        when(knowledgeAgent.apply(command.evidence(), List.of(), command.knowledgeDecision(), 9L))
+                .thenReturn(new KnowledgeBucketNormalizationAgent.KnowledgeClassificationOutcome("k", List.of(), List.of(), "m", "s", List.of()));
+        when(functionAgent.apply(command.evidence(), List.of(), command.gate(), command.functionDecision(), 9L))
+                .thenReturn(new FunctionCapabilityAttributionAgent.FunctionAttributionOutcome("f", List.of(), List.of(), "m", "s", List.of()));
+        when(scoringService.plannedBucketIds(any())).thenReturn(List.of(5L));
+        CapabilityV2ScoringService.ScoringOutcome scoring = new CapabilityV2ScoringService.ScoringOutcome("e", 0, List.of());
+        when(scoringService.correct(any())).thenReturn(new CapabilityV2ScoringService.CorrectionOutcome(scoring, 1, List.of()));
+
+        CapabilityV2PipelineWriter.WriteResult result = writer().write(command);
+
+        assertEquals(1, result.correction().supersededLinks());
+        verify(scoringService, never()).score(any());
+    }
+
+    @Test
+    void aCorrectionLandingOnABucketUnderReviewIsRolledBack() {
+        CapabilityV2PipelineWriter.WriteCommand command = command();
+        when(scoringService.ledgerState(command.evidence())).thenReturn(CapabilityV2ScoringService.LedgerState.CHANGED);
+        when(knowledgeAgent.apply(command.evidence(), List.of(), command.knowledgeDecision(), 9L))
+                .thenReturn(new KnowledgeBucketNormalizationAgent.KnowledgeClassificationOutcome("k", List.of(), List.of(), "m", "s", List.of()));
+        when(functionAgent.apply(command.evidence(), List.of(), command.gate(), command.functionDecision(), 9L))
+                .thenReturn(new FunctionCapabilityAttributionAgent.FunctionAttributionOutcome("f", List.of(), List.of(), "m", "s", List.of()));
+        when(scoringService.plannedBucketIds(any())).thenReturn(List.of(5L));
+        when(scoringService.reviewOpen("student-1", 5L)).thenReturn(true);
+
+        assertThrows(CapabilityV2PipelineWriter.CorrectionDeferredException.class, () -> writer().write(command));
+        verify(scoringService, never()).correct(any());
     }
 
     private CapabilityV2PipelineWriter writer() {
